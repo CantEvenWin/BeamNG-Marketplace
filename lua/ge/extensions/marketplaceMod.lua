@@ -5,6 +5,7 @@ local M = {}
 local logTag = "marketplaceMod"
 local C = require("marketplaceModCore")
 local LC = require("marketplaceModLibCore")
+local UI = require("marketplaceModUi")
 
 local SNAP_FILE = "settings/marketplaceMod/snapshots.json"
 local PROFILE_FILE = "settings/marketplaceMod/profile.json"
@@ -440,7 +441,143 @@ local function crawlAllowed() return not levelLoaded end
 function M.onClientPreStartMission() levelLoaded = true end
 function M.onClientStartMission() levelLoaded = true end
 function M.onClientEndMission() levelLoaded = false end
-function M.uiClose() uiVisible = false; if catalogDirty then catalogSaveTimer = 0; saveCatalog(); catalogDirty = false end end
+-- ---------- UI route restore (0.39+ Lua router / legacy Angular) ----------
+local uiRoute, uiPrevRoute = nil, nil
+local uiIntercepted = false
+local uiSilentClose = false
+local uiWatchUntil, uiWatchPrev = 0, nil
+local uiClock = 0
+local uiOpenedOnce = false
+
+local function uiRouter()
+  local r = rawget(_G, "ui_router")
+  if type(r) == "table" then return r end
+  pcall(function()
+    if extensions and extensions.ui_router then r = extensions.ui_router end
+  end)
+  return type(r) == "table" and r or nil
+end
+
+local function currentUiRoute()
+  local r = uiRouter()
+  if not r then return uiRoute end
+  local ok, cur = pcall(function()
+    if r.getCurrent then return r.getCurrent() end
+    if r.getState then
+      local s = r.getState()
+      return s and (s.currentRoute or s.current) or nil
+    end
+    return nil
+  end)
+  if ok then
+    local name = UI.routeName(cur)
+    if name then uiRoute = name; return name end
+  end
+  return uiRoute
+end
+
+local function navigateUi(name, params)
+  name = UI.normalizeRoute(name)
+  if not name then return false end
+  local r = uiRouter()
+  if r and r.navigate then
+    local ok = pcall(r.navigate, name, params)
+    if ok then uiRoute = name; return true end
+  end
+  if name == "menu" then
+    local mm = rawget(_G, "ui_menuManager")
+    if type(mm) == "table" and mm.closeToMenu then
+      if pcall(mm.closeToMenu) then uiRoute = "menu"; return true end
+    end
+  end
+  if guihooks then
+    guihooks.trigger("ChangeState", { state = name, params = params or {} })
+    uiRoute = name
+    return true
+  end
+  return false
+end
+
+local function reloadUi()
+  local r = uiRouter()
+  if r and r.reload then return pcall(r.reload) end
+  local cur = currentUiRoute()
+  if cur then return navigateUi(cur) end
+  return false
+end
+
+function M.restoreUiAfterClose()
+  local cur = currentUiRoute()
+  local target, why = UI.pickRestoreTarget({
+    previous = uiPrevRoute, current = cur, inLevel = levelLoaded,
+    intercepted = uiIntercepted, silent = uiSilentClose,
+  })
+  local intercepted = uiIntercepted
+  uiIntercepted = false
+  uiSilentClose = false
+  uiWatchPrev = uiPrevRoute
+  if target then
+    if cur and target == cur then reloadUi()
+    else navigateUi(target) end
+    log("I", logTag, "restore UI after close -> " .. tostring(target) .. " (" .. tostring(why) .. ")")
+  elseif intercepted then
+    -- Overlay hid a cancelled repository transition; remount whatever route Lua still thinks is current.
+    reloadUi()
+    log("I", logTag, "reload UI after intercepted repository close (" .. tostring(cur) .. ")")
+  end
+  uiWatchUntil = uiClock + 2.0
+end
+
+local uiRecoverAt = 0
+function M.uiRecoverIfStuck()
+  if uiVisible then return false end
+  if not uiOpenedOnce and uiWatchUntil <= uiClock then return false end
+  if uiClock < uiRecoverAt then return false end
+  local cur = currentUiRoute()
+  if not UI.needsWatchdog({ visible = uiVisible, current = cur, intercepted = uiWatchUntil > uiClock, silent = false }) then
+    return false
+  end
+  uiRecoverAt = uiClock + 0.4
+  local target = UI.watchdogTarget({ previous = uiWatchPrev or uiPrevRoute, current = cur, inLevel = levelLoaded })
+  log("W", logTag, "UI stuck after Marketplace close (route " .. tostring(cur) .. "), recovering to " .. tostring(target))
+  if target == cur then reloadUi() else navigateUi(target) end
+  return true
+end
+
+function M.onUiChangedState(toState, fromState)
+  local toName = UI.routeName(toState)
+  local fromName = UI.routeName(fromState)
+  if toName then uiRoute = toName end
+  if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
+  if UI.isRepoRoute(toName) then
+    uiIntercepted = true
+    if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
+  end
+end
+
+function M.uiNoteRoute(fromRoute, intercepted)
+  local fromName = UI.routeName(fromRoute)
+  if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
+  if intercepted == true or intercepted == "true" then uiIntercepted = true end
+  local cur = currentUiRoute()
+  if UI.isRepoRoute(cur) then uiIntercepted = true end
+end
+
+function M.uiClose(silent)
+  uiVisible = false
+  if catalogDirty then catalogSaveTimer = 0; saveCatalog(); catalogDirty = false end
+  uiSilentClose = silent == true or silent == "true" or silent == 1
+  if uiSilentClose then
+    uiIntercepted = false
+    uiWatchUntil = 0
+    return
+  end
+  M.restoreUiAfterClose()
+end
+
+function M.uiNavigate(name)
+  return navigateUi(name)
+end
 
 local QUICK_MAX_PAGES = 8
 local fullPassJob
@@ -813,14 +950,15 @@ end
 M.oldRepoFinderActive = oldRepoFinderActive
 
 -- ---------- UI entry points (called from the Marketplace UI) ----------
-function M.uiOpen()
+function M.uiOpen(fromRoute, intercepted)
   gameMajor = gameMajor or getGameMajor()
+  M.uiNoteRoute(fromRoute, intercepted == true or intercepted == "true" or UI.isRepoRoute(currentUiRoute()))
   local ok, why = online()
   if guihooks then
     guihooks.trigger("MarketplaceModHello", { gameMajor = gameMajor, online = ok, reason = why, oldRepoFinder = oldRepoFinderActive(),
       categories = (function() local o = {} for _, c in ipairs(C.categories) do o[#o + 1] = { id = c[1], name = c[2] } end return o end)() })
   end
-  uiSeen = true; uiVisible = true
+  uiSeen = true; uiVisible = true; uiOpenedOnce = true
   M.startOpenCheck()
   if #pool == 0 then loadCatalog(); pcall(loadSeed) end
   installedDirty = true; sendInstalled(true)
@@ -952,7 +1090,9 @@ end
 function M.uiQueueCheck() pcall(function() core_repository.uiUpdateQueue() end) end
 
 function M.uiOpenModsManager()
-  if guihooks then guihooks.trigger("ChangeState", { state = "menu.mods.local" }) end
+  if not navigateUi("menu.mods.local") and guihooks then
+    guihooks.trigger("ChangeState", { state = "menu.mods.local" })
+  end
 end
 
 -- the game broadcasts these extension hooks when mods change
@@ -1034,8 +1174,11 @@ M.open = M.toggle
 local levelCheck = 0
 function M.onUpdate(dtReal)
   dtReal = dtReal or 0.016
+  uiClock = uiClock + dtReal
   levelCheck = levelCheck - dtReal
   if levelCheck <= 0 then levelCheck = 2; levelLoaded = detectLevel() end
+  if uiWatchUntil > 0 and uiClock <= uiWatchUntil then M.uiRecoverIfStuck()
+  elseif uiWatchUntil > 0 and uiClock > uiWatchUntil then uiWatchUntil = 0 end
   if levelLoaded then return end -- in a level (driving or paused): do nothing at all
   clock = clock + dtReal
   if core_online then pump(dtReal) end
@@ -1076,6 +1219,7 @@ end
 
 function M.onExtensionLoaded()
   gameMajor = getGameMajor()
+  pcall(function() if extensions and extensions.load then extensions.load("ui_router"); extensions.load("ui_menuManager") end end)
   log("I", logTag, "Marketplace loaded, game major " .. tostring(gameMajor))
 end
 
@@ -1090,5 +1234,7 @@ function M.uiSetAutomationHidden(hide)
   dirty.home = true; dirty.query = true; dirty.catalog = true
 end
 M.uiSetAutomation = function(on) M.uiSetAutomationHidden(on == false) end
-M._state = function() return { pool = pool, pending = pending, snap = snap, profile = profile, crawl = crawl, lowQueue = lowQueue } end
+M._state = function() return { pool = pool, pending = pending, snap = snap, profile = profile, crawl = crawl, lowQueue = lowQueue,
+  uiRoute = uiRoute, uiPrevRoute = uiPrevRoute, uiIntercepted = uiIntercepted, uiVisible = uiVisible } end
+M._ui = UI
 return M

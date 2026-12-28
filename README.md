@@ -43,6 +43,7 @@ To uninstall, delete `Marketplace.zip` from the mods folder, or turn it off in t
 ## Notes
 
 - Marketplace works in the main menu only. Once a level is loaded it stays idle, so it has no effect on in-game performance.
+- Closing Marketplace (✕, Esc, or Back) returns you to the screen you came from. If a game update ever leaves a blank screen after close, press Esc once more: Marketplace asks the game UI router to recover.
 - It keeps its data (catalog cache, tags, notes, packs and settings) in `settings/marketplaceMod/` inside your BeamNG user folder.
 - Deleting mods always asks for confirmation first. Cleanup tools move files to a recycle folder instead of deleting them.
 
@@ -50,10 +51,16 @@ To uninstall, delete `Marketplace.zip` from the mods folder, or turn it off in t
 
 The mod's files are the `lua`, `scripts`, `ui` and `marketplaceMod` folders. Zip those four folders (not the folder that contains them) into `Marketplace.zip`.
 
+Automated checks (no game install required):
+
+```
+bash tests/run.sh
+```
+
 ## Bug reports
 
 Found a bug or have an idea? Please open an [issue](../../issues). It helps to include:
-- your game version
+- your game version (this release is updated for BeamNG.drive 0.41)
 - what you did and what happened
 - any `Marketplace` lines from `beamng.log` (in your BeamNG user folder)
 

@@ -12,7 +12,7 @@
   },
   "description": "Opens the Marketplace.",
   "author": "CantEvenWin",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "directive": "marketplaceModApp",
   "category": "Utilities",
   "isAuxiliary": false,
