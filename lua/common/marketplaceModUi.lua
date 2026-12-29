@@ -21,6 +21,13 @@ U.STUCK_ROUTES = {
   blankstate = true,
 }
 
+-- Routes that mean a level, loading screen, or play session is in progress.
+U.BUSY_ROUTES = {
+  play = true,
+  loading = true,
+  ["menu.loading"] = true,
+}
+
 -- Old Angular names that 0.39+ replaced with Vue / Lua-router names.
 U.ROUTE_ALIASES = {
   ["menu.mainmenu"] = "menu",
@@ -88,6 +95,15 @@ function U.isStuckRoute(name)
   return false
 end
 
+function U.isBusyRoute(name)
+  name = U.normalizeRoute(name)
+  if not name then return false end
+  local l = name:lower()
+  if U.BUSY_ROUTES[l] then return true end
+  if l:find("loading", 1, true) then return true end
+  return false
+end
+
 -- A route we can send the player back to after closing Marketplace.
 function U.isSafeReturn(name)
   name = U.normalizeRoute(name)
@@ -101,12 +117,21 @@ function U.fallbackRoute(inLevel)
   return inLevel and "pause" or "menu"
 end
 
+-- Recovery / restore must stay idle while a level, load, or BeamMP session owns the UI.
+function U.sessionBusy(opts)
+  opts = type(opts) == "table" and opts or {}
+  if opts.joining or opts.inSession or opts.loading then return true end
+  if U.isBusyRoute(opts.current) or U.isBusyRoute(opts.pending) then return true end
+  return false
+end
+
 -- Decide where to go after the overlay closes.
 -- opts: previous, current, inLevel, intercepted, silent
 -- Returns target route or nil (leave the current screen alone), plus a reason.
 function U.pickRestoreTarget(opts)
   opts = type(opts) == "table" and opts or {}
   if opts.silent then return nil, "silent" end
+  if U.sessionBusy(opts) then return nil, "session-busy" end
   local prev = U.normalizeRoute(opts.previous)
   local cur = U.normalizeRoute(opts.current)
   local intercepted = opts.intercepted == true
@@ -130,9 +155,11 @@ function U.needsWatchdog(opts)
   opts = type(opts) == "table" and opts or {}
   if opts.visible then return false end
   if opts.silent then return false end
+  if U.sessionBusy(opts) then return false end
   local cur = U.normalizeRoute(opts.current)
+  local pending = U.normalizeRoute(opts.pending)
   if U.isStuckRoute(cur) then return true end
-  if opts.intercepted and U.isRepoRoute(cur) then return true end
+  if U.isRepoRoute(cur) or U.isRepoRoute(pending) then return true end
   return false
 end
 

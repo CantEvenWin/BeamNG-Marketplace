@@ -448,6 +448,13 @@ local uiSilentClose = false
 local uiWatchUntil, uiWatchPrev = 0, nil
 local uiClock = 0
 local uiOpenedOnce = false
+local uiRepoRecover = false
+local uiSettleAt = -1e9
+local uiOverlayHiddenReason = nil
+
+local function uiLog(level, msg)
+  log(level or "I", logTag, "Marketplace UI: " .. tostring(msg))
+end
 
 local function uiRouter()
   local r = rawget(_G, "ui_router")
@@ -456,6 +463,26 @@ local function uiRouter()
     if extensions and extensions.ui_router then r = extensions.ui_router end
   end)
   return type(r) == "table" and r or nil
+end
+
+local function navState()
+  local ns = rawget(_G, "ui_router_navigationState")
+  if type(ns) == "table" then return ns end
+  pcall(function()
+    if extensions and extensions.ui_router_navigationState then ns = extensions.ui_router_navigationState end
+  end)
+  return type(ns) == "table" and ns or nil
+end
+
+local function transitionMgr()
+  local tm = rawget(_G, "ui_router_managers_transitionManager")
+  if type(tm) == "table" then return tm end
+  pcall(function()
+    if extensions and extensions.ui_router_managers_transitionManager then
+      tm = extensions.ui_router_managers_transitionManager
+    end
+  end)
+  return type(tm) == "table" and tm or nil
 end
 
 local function currentUiRoute()
@@ -476,9 +503,70 @@ local function currentUiRoute()
   return uiRoute
 end
 
+local function pendingUiRoute()
+  local ns = navState()
+  if ns and ns.getPendingEntry then
+    local ok, entry = pcall(ns.getPendingEntry)
+    if ok then
+      local name = UI.routeName(entry)
+      if name then return name end
+    end
+  end
+  local tm = transitionMgr()
+  if tm and tm.getToRoute then
+    local ok, to = pcall(tm.getToRoute)
+    if ok then return UI.routeName(to) end
+  end
+  return nil
+end
+
+local function transitionId()
+  local tm = transitionMgr()
+  if tm and tm.getTransitionId then
+    local ok, id = pcall(tm.getTransitionId)
+    if ok and type(id) == "string" and id ~= "" then return id end
+  end
+  return nil
+end
+
+local function mpFlag(fn)
+  local busy = false
+  pcall(function()
+    local mp = rawget(_G, "MPCoreNetwork") or (extensions and extensions.MPCoreNetwork)
+    if mp and type(mp[fn]) == "function" then busy = mp[fn]() == true end
+  end)
+  if busy then return true end
+  pcall(function()
+    local m = rawget(_G, "marketplaceModMP") or (extensions and extensions.marketplaceModMP)
+    if fn == "isGoingMPSession" and m and m.joining then busy = m.joining() == true end
+    if fn == "isMPSession" and m and m.inSession then busy = m.inSession() == true end
+  end)
+  return busy
+end
+
+function M.uiSessionBusy()
+  local cur, pending = currentUiRoute(), pendingUiRoute()
+  local loading = false
+  pcall(function()
+    if core_gamestate and core_gamestate.loading then loading = core_gamestate.loading == true end
+  end)
+  return UI.sessionBusy({
+    joining = mpFlag("isGoingMPSession"),
+    inSession = mpFlag("isMPSession"),
+    loading = loading or ((levelLoaded or detectLevel()) and (UI.isBusyRoute(cur) or UI.isBusyRoute(pending) or not cur)),
+    current = cur,
+    pending = pending,
+  }), cur, pending
+end
+
 local function navigateUi(name, params)
   name = UI.normalizeRoute(name)
   if not name then return false end
+  local busy = M.uiSessionBusy()
+  if busy then
+    uiLog("I", "skip navigate to " .. tostring(name) .. " (session busy)")
+    return false
+  end
   local r = uiRouter()
   if r and r.navigate then
     local ok = pcall(r.navigate, name, params)
@@ -499,6 +587,10 @@ local function navigateUi(name, params)
 end
 
 local function reloadUi()
+  if M.uiSessionBusy() then
+    uiLog("I", "skip UI reload (session busy)")
+    return false
+  end
   local r = uiRouter()
   if r and r.reload then return pcall(r.reload) end
   local cur = currentUiRoute()
@@ -506,10 +598,66 @@ local function reloadUi()
   return false
 end
 
+-- Finish the Lua handshake that Angular never completes after we cancel repository.
+local function ackRoute(routeName, tid)
+  local r = uiRouter()
+  if not (r and r.routeChangeComplete and routeName) then return false, "no-router" end
+  local frameworks = { "angular", "legacy", "vue" }
+  for i = 1, #frameworks do
+    local fw = frameworks[i]
+    local ok, res = pcall(r.routeChangeComplete, fw, routeName, tid)
+    local success = ok and (res == true or (type(res) == "table" and res.success ~= false and res.result ~= false))
+    uiLog("I", string.format("route ack %s via %s tid=%s ok=%s result=%s",
+      tostring(routeName), fw, tostring(tid), tostring(ok), tostring(type(res) == "table" and (res.reason or res.success) or res)))
+    if success then return true, fw end
+  end
+  return false, "ack-failed"
+end
+
+function M.uiSettleIntercept(fromRoute)
+  local fromName = UI.routeName(fromRoute)
+  if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
+  uiIntercepted = true
+  uiRepoRecover = true
+  local busy, cur, pending = M.uiSessionBusy()
+  uiLog("I", string.format("intercept repository from=%s current=%s pending=%s busy=%s",
+    tostring(fromName), tostring(cur), tostring(pending), tostring(busy)))
+  if busy then
+    uiLog("I", "skip intercept settle (session busy)")
+    return false
+  end
+  uiSettleAt = uiClock
+  local tid = transitionId()
+  if pending and UI.isRepoRoute(pending) then
+    ackRoute(pending, tid)
+  elseif UI.isRepoRoute(cur) then
+    ackRoute(cur, tid)
+  end
+  cur, pending = currentUiRoute(), pendingUiRoute()
+  local target = UI.isSafeReturn(uiPrevRoute) and uiPrevRoute or UI.fallbackRoute(levelLoaded)
+  if pending and UI.isRepoRoute(pending) then
+    uiLog("W", "repository still pending after ack; navigating to " .. tostring(target))
+    navigateUi(target)
+  elseif UI.isRepoRoute(cur) or UI.isStuckRoute(cur) or not cur then
+    uiLog("I", "settle intercepted repository -> " .. tostring(target))
+    if cur and target == cur then reloadUi() else navigateUi(target) end
+  else
+    uiLog("I", "intercept settled; Lua already on " .. tostring(cur))
+  end
+  return true
+end
+
 function M.restoreUiAfterClose()
-  local cur = currentUiRoute()
+  local busy, cur, pending = M.uiSessionBusy()
+  if busy then
+    uiLog("I", "skip restore after close (session busy, route " .. tostring(cur) .. ")")
+    uiIntercepted = false
+    uiSilentClose = false
+    uiWatchUntil = 0
+    return
+  end
   local target, why = UI.pickRestoreTarget({
-    previous = uiPrevRoute, current = cur, inLevel = levelLoaded,
+    previous = uiPrevRoute, current = cur, pending = pending, inLevel = levelLoaded,
     intercepted = uiIntercepted, silent = uiSilentClose,
   })
   local intercepted = uiIntercepted
@@ -519,28 +667,39 @@ function M.restoreUiAfterClose()
   if target then
     if cur and target == cur then reloadUi()
     else navigateUi(target) end
-    log("I", logTag, "restore UI after close -> " .. tostring(target) .. " (" .. tostring(why) .. ")")
+    uiLog("I", "restore UI after close -> " .. tostring(target) .. " (" .. tostring(why) .. ")")
+    uiRepoRecover = false
   elseif intercepted then
-    -- Overlay hid a cancelled repository transition; remount whatever route Lua still thinks is current.
     reloadUi()
-    log("I", logTag, "reload UI after intercepted repository close (" .. tostring(cur) .. ")")
+    uiLog("I", "reload UI after intercepted repository close (" .. tostring(cur) .. ")")
+  else
+    uiLog("I", "close left route " .. tostring(cur) .. " (" .. tostring(why) .. ")")
+    if UI.isSafeReturn(cur) then uiRepoRecover = false end
   end
-  uiWatchUntil = uiClock + 2.0
+  uiWatchUntil = uiClock + 4.0
 end
 
 local uiRecoverAt = 0
 function M.uiRecoverIfStuck()
   if uiVisible then return false end
-  if not uiOpenedOnce and uiWatchUntil <= uiClock then return false end
+  local busy, cur, pending = M.uiSessionBusy()
+  if busy then return false end
+  if uiSilentClose then return false end
+  if not uiOpenedOnce and uiWatchUntil <= uiClock and not uiRepoRecover then return false end
   if uiClock < uiRecoverAt then return false end
-  local cur = currentUiRoute()
-  if not UI.needsWatchdog({ visible = uiVisible, current = cur, intercepted = uiWatchUntil > uiClock, silent = false }) then
+  if not UI.needsWatchdog({
+    visible = uiVisible, current = cur, pending = pending,
+    intercepted = uiRepoRecover or uiWatchUntil > uiClock, silent = uiSilentClose,
+    inLevel = levelLoaded,
+  }) then
     return false
   end
   uiRecoverAt = uiClock + 0.4
   local target = UI.watchdogTarget({ previous = uiWatchPrev or uiPrevRoute, current = cur, inLevel = levelLoaded })
-  log("W", logTag, "UI stuck after Marketplace close (route " .. tostring(cur) .. "), recovering to " .. tostring(target))
+  uiLog("W", "UI stuck after overlay hide (route " .. tostring(cur) .. ", pending " .. tostring(pending)
+    .. ", reason " .. tostring(uiOverlayHiddenReason) .. "), recovering to " .. tostring(target))
   if target == cur then reloadUi() else navigateUi(target) end
+  uiRepoRecover = false
   return true
 end
 
@@ -551,6 +710,7 @@ function M.onUiChangedState(toState, fromState)
   if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
   if UI.isRepoRoute(toName) then
     uiIntercepted = true
+    uiRepoRecover = true
     if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
   end
 end
@@ -558,16 +718,39 @@ end
 function M.uiNoteRoute(fromRoute, intercepted)
   local fromName = UI.routeName(fromRoute)
   if UI.isSafeReturn(fromName) then uiPrevRoute = fromName end
-  if intercepted == true or intercepted == "true" then uiIntercepted = true end
+  if intercepted == true or intercepted == "true" then uiIntercepted = true; uiRepoRecover = true end
   local cur = currentUiRoute()
-  if UI.isRepoRoute(cur) then uiIntercepted = true end
+  if UI.isRepoRoute(cur) then uiIntercepted = true; uiRepoRecover = true end
 end
 
-function M.uiClose(silent)
+function M.uiOverlayHidden(reason)
+  uiOverlayHiddenReason = reason or "hidden"
+  uiLog("I", "overlay hidden (" .. tostring(uiOverlayHiddenReason) .. "), visible=" .. tostring(uiVisible)
+    .. ", silent=" .. tostring(uiSilentClose) .. ", route=" .. tostring(currentUiRoute()))
+  if M.uiSessionBusy() then
+    uiLog("I", "overlay hidden during busy session; no recovery")
+    return false
+  end
+  if uiSilentClose then return false end
+  uiVisible = false
+  return M.uiRecoverIfStuck()
+end
+
+function M.uiClose(silent, reason)
   uiVisible = false
   if catalogDirty then catalogSaveTimer = 0; saveCatalog(); catalogDirty = false end
   uiSilentClose = silent == true or silent == "true" or silent == 1
+  uiOverlayHiddenReason = reason or (uiSilentClose and "silent-close" or "close")
+  uiLog("I", "overlay close silent=" .. tostring(uiSilentClose) .. " reason=" .. tostring(uiOverlayHiddenReason)
+    .. " route=" .. tostring(currentUiRoute()) .. " pending=" .. tostring(pendingUiRoute()))
   if uiSilentClose then
+    uiIntercepted = false
+    uiRepoRecover = false
+    uiWatchUntil = 0
+    return
+  end
+  if M.uiSessionBusy() then
+    uiLog("I", "skip close restore (session busy)")
     uiIntercepted = false
     uiWatchUntil = 0
     return
@@ -578,6 +761,17 @@ end
 function M.uiNavigate(name)
   return navigateUi(name)
 end
+
+-- Boot the overlay without registering a Vue UI mod. A file under ui/ui-vue/mods
+-- makes BeamNG reload every Vue UI entry when this zip is mounted or unmounted.
+local function bootOverlayJs()
+  if M.uiSessionBusy() then return end
+  local js = [[(function(){try{if(window.MarketplaceModMarket)return;var u="/ui/modModules/marketplaceMod/marketplaceMod.js";import(u).then(function(m){if(m&&m.bootMarketplaceStandalone)m.bootMarketplaceStandalone();}).catch(function(e){console.error("Marketplace boot",e);});}catch(e){console.error("Marketplace boot",e);}})();]]
+  pcall(function()
+    if be and be.executeJS then be:executeJS(js) end
+  end)
+end
+M.uiBootOverlay = bootOverlayJs
 
 local QUICK_MAX_PAGES = 8
 local fullPassJob
@@ -952,7 +1146,12 @@ M.oldRepoFinderActive = oldRepoFinderActive
 -- ---------- UI entry points (called from the Marketplace UI) ----------
 function M.uiOpen(fromRoute, intercepted)
   gameMajor = gameMajor or getGameMajor()
-  M.uiNoteRoute(fromRoute, intercepted == true or intercepted == "true" or UI.isRepoRoute(currentUiRoute()))
+  uiSilentClose = false
+  uiOverlayHiddenReason = nil
+  M.uiNoteRoute(fromRoute, intercepted == true or intercepted == "true" or UI.isRepoRoute(currentUiRoute()) or UI.isRepoRoute(pendingUiRoute()))
+  uiLog("I", "overlay open from=" .. tostring(fromRoute) .. " intercepted=" .. tostring(uiIntercepted)
+    .. " route=" .. tostring(currentUiRoute()) .. " pending=" .. tostring(pendingUiRoute()))
+  if uiIntercepted then M.uiSettleIntercept(fromRoute) end
   local ok, why = online()
   if guihooks then
     guihooks.trigger("MarketplaceModHello", { gameMajor = gameMajor, online = ok, reason = why, oldRepoFinder = oldRepoFinderActive(),
@@ -1098,7 +1297,17 @@ end
 -- the game broadcasts these extension hooks when mods change
 function M.onModManagerStateChanged() installedDirty = true; sendInstalled() end
 function M.onModActivated() installedDirty = true; sendInstalled() end
-function M.onModDeactivated() installedDirty = true; sendInstalled() end
+function M.onModDeactivated()
+  installedDirty = true
+  if M.uiSessionBusy() then
+    uiLog("I", "mod deactivated during busy session; no UI recovery")
+    uiVisible = false
+    uiWatchUntil = 0
+    uiRepoRecover = false
+    return
+  end
+  sendInstalled()
+end
 function M.onModManagerReady() installedDirty = true; sendInstalled() end
 
 function M.uiCatalog() if guihooks then guihooks.trigger("MarketplaceModCatalog", catalogStatus()) end end
@@ -1177,9 +1386,15 @@ function M.onUpdate(dtReal)
   uiClock = uiClock + dtReal
   levelCheck = levelCheck - dtReal
   if levelCheck <= 0 then levelCheck = 2; levelLoaded = detectLevel() end
-  if uiWatchUntil > 0 and uiClock <= uiWatchUntil then M.uiRecoverIfStuck()
-  elseif uiWatchUntil > 0 and uiClock > uiWatchUntil then uiWatchUntil = 0 end
-  if levelLoaded then return end -- in a level (driving or paused): do nothing at all
+  local busy = M.uiSessionBusy()
+  if busy then
+    uiWatchUntil = 0
+  elseif (uiWatchUntil > 0 and uiClock <= uiWatchUntil) or (uiRepoRecover and not uiVisible) then
+    M.uiRecoverIfStuck()
+  elseif uiWatchUntil > 0 and uiClock > uiWatchUntil then
+    uiWatchUntil = 0
+  end
+  if levelLoaded or busy then return end -- in a level, load, or BeamMP session: do nothing at all
   clock = clock + dtReal
   if core_online then pump(dtReal) end
   dirtyTimer = dirtyTimer - dtReal
@@ -1219,11 +1434,24 @@ end
 
 function M.onExtensionLoaded()
   gameMajor = getGameMajor()
-  pcall(function() if extensions and extensions.load then extensions.load("ui_router"); extensions.load("ui_menuManager") end end)
+  pcall(function()
+    if extensions and extensions.load then
+      extensions.load("ui_router")
+      extensions.load("ui_menuManager")
+      extensions.load("ui_router_navigationState")
+      extensions.load("ui_router_managers_transitionManager")
+    end
+  end)
   log("I", logTag, "Marketplace loaded, game major " .. tostring(gameMajor))
+  bootOverlayJs()
 end
 
-function M.onExtensionUnloaded() saveSnap(); saveProfile(); saveImgCache(); if #pool > 0 then saveCatalog() end end
+function M.onUiReady() bootOverlayJs() end
+
+function M.onExtensionUnloaded()
+  uiLog("I", "extension unloaded; no UI navigation")
+  saveSnap(); saveProfile(); saveImgCache(); if #pool > 0 then saveCatalog() end
+end
 M.onExit = M.onExtensionUnloaded
 
 M._core = C
@@ -1235,6 +1463,7 @@ function M.uiSetAutomationHidden(hide)
 end
 M.uiSetAutomation = function(on) M.uiSetAutomationHidden(on == false) end
 M._state = function() return { pool = pool, pending = pending, snap = snap, profile = profile, crawl = crawl, lowQueue = lowQueue,
-  uiRoute = uiRoute, uiPrevRoute = uiPrevRoute, uiIntercepted = uiIntercepted, uiVisible = uiVisible } end
+  uiRoute = uiRoute, uiPrevRoute = uiPrevRoute, uiIntercepted = uiIntercepted, uiVisible = uiVisible,
+  uiRepoRecover = uiRepoRecover, uiSilentClose = uiSilentClose } end
 M._ui = UI
 return M

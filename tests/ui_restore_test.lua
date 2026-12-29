@@ -50,7 +50,7 @@ eq(t, "pause", "in-level fallback is pause")
 
 t, why = UI.pickRestoreTarget({ previous = "play", current = "play", intercepted = false })
 eq(t, nil, "overlay-only close on play leaves the route")
-eq(why, "already-there", "already there")
+eq(why, "session-busy", "play does not restore or recover")
 
 t, why = UI.pickRestoreTarget({ previous = "menu", current = "menu", intercepted = true })
 eq(t, "menu", "intercepted close remounts menu even if Lua never left it")
@@ -60,10 +60,19 @@ eq(t, nil, "silent close does not restore")
 
 ok(UI.needsWatchdog({ visible = false, current = "unknown", intercepted = true }), "watchdog unknown")
 ok(UI.needsWatchdog({ visible = false, current = "menu.mods.repository", intercepted = true }), "watchdog leftover repo")
+ok(UI.needsWatchdog({ visible = false, current = "menu", pending = "menu.mods.repository" }), "watchdog pending repo")
 ok(not UI.needsWatchdog({ visible = true, current = "unknown" }), "no watchdog while open")
 ok(not UI.needsWatchdog({ visible = false, current = "menu", intercepted = true }), "menu is healthy")
+ok(not UI.needsWatchdog({ visible = false, current = "play", inLevel = true }), "no watchdog in a level")
+ok(not UI.needsWatchdog({ visible = false, current = "menu", joining = true }), "no watchdog during BeamMP join")
+ok(UI.sessionBusy({ inSession = true }), "BeamMP session is busy")
+ok(UI.isBusyRoute("play"), "play is a busy route")
 eq(UI.watchdogTarget({ previous = "pause.mods.local", inLevel = true }), "pause.mods.local", "watchdog prefers previous")
 eq(UI.watchdogTarget({ inLevel = false }), "menu", "watchdog menu fallback")
+
+t, why = UI.pickRestoreTarget({ previous = "menu", current = "play", joining = true, intercepted = true })
+eq(t, nil, "no restore navigation during a BeamMP join")
+eq(why, "session-busy", "session busy reason")
 
 -- Integration: marketplaceMod restore talks to a fake Lua router.
 local navigated, reloaded = {}, 0
@@ -90,9 +99,10 @@ eq(navigated[#navigated], "menu", "uiClose navigates back to menu")
 eq(M._state().uiVisible, false, "uiClose clears visible")
 
 -- Silent close (Classic repository) must not yank the player off the stock screen.
-navigated = {}
 current = { resolved = { name = "menu.mods.repository" } }
 M.uiOpen("menu", true)
+navigated = {}
+current = { resolved = { name = "menu.mods.repository" } }
 M.uiClose(true)
 eq(#navigated, 0, "silent close does not navigate")
 

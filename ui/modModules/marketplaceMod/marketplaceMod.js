@@ -930,19 +930,26 @@ export function createMarket(doc, lua, opts = {}) {
     applyPerf(); applyAccent(); if (!accentSeen()) st.welcome = true; root.classList.add("open");
     const from = st.returnRoute ? JSON.stringify(String(st.returnRoute)) : "nil";
     call("uiOpen", from + "," + (st.returnRoute ? "true" : "false"));
+    if (st.returnRoute) {
+      try { lua('extensions.marketplaceMod.uiSettleIntercept(' + JSON.stringify(String(st.returnRoute)) + ')'); } catch (e) { } /* finish the 0.41 handshake */
+    }
     if (typeof view === "string" && view) go(view); else render(true);
     startHero();
   }
   // silent: the router is already navigating somewhere else (e.g. the game's Back button)
-  function close(silent) {
+  function close(silent, reason) {
     const was = root.classList.contains("open");
     typingOff(); try { const a = doc.activeElement; if (a && root.contains(a) && a.blur) a.blur(); } catch (e) { } /* ignore */
     root.classList.remove("open"); stopHero(); stopServerRefresh(); st.confirm = null;
-    if (was) call("uiClose", silent ? "true" : "false");
+    const why = reason || (silent ? "silent-close" : "close");
+    try { console.info("Marketplace overlay hide: " + why); } catch (e) { } /* ignore */
+    if (was) call("uiClose", (silent ? "true" : "false") + "," + JSON.stringify(String(why)));
     if (was && !silent && opts.onClose) { try { opts.onClose(); } catch (e) { console.error("Marketplace onClose", e); } }
     if (was && !silent) {
       try { lua('extensions.marketplaceMod.uiRecoverIfStuck()'); } catch (e) { } /* Lua restore is authoritative on 0.39+ */
       win.setTimeout(() => { try { lua('extensions.marketplaceMod.uiRecoverIfStuck()'); } catch (e) { } }, 280);
+    } else if (was && silent) {
+      try { lua('extensions.marketplaceMod.uiOverlayHidden(' + JSON.stringify(String(why)) + ')'); } catch (e) { } /* ignore */
     }
     st.returnRoute = null;
   }
@@ -2948,8 +2955,20 @@ export function isSafeReturn(name) {
   return true;
 }
 
+export function isBusyRoute(name) {
+  name = routeNameOf(name);
+  if (!name) return false;
+  const l = String(name).toLowerCase();
+  return l === "play" || l === "loading" || l.indexOf("loading") !== -1;
+}
+
+export function sessionBusy(opts = {}) {
+  return !!(opts.joining || opts.inSession || opts.loading || isBusyRoute(opts.current) || isBusyRoute(opts.pending));
+}
+
 export function pickRestoreTarget(opts = {}) {
   if (opts.silent) return { target: null, reason: "silent" };
+  if (sessionBusy(opts)) return { target: null, reason: "session-busy" };
   const prev = routeNameOf(opts.previous);
   const cur = routeNameOf(opts.current);
   const intercepted = opts.intercepted === true;
@@ -2974,6 +2993,7 @@ export function installStateOverride($rootScope, $injector, cfg, flags) {
   let back = null; // { name, params } of the state the user came from
   let leaving = false; // our own navigation in progress
   let engaged = false; // overlay is currently standing in for STATE
+  let holdOverlay = false; // keep the overlay up while Lua settles the cancelled repository route
   const usable = st => { if (!st || !st.name || isTaken(st) || st.abstract) return false;
     const $state = get("$state"); if (!$state || !$state.get) return true; const d = $state.get(st.name); return !!d && !d.abstract; };
   const remember = (from, params) => {
@@ -2981,7 +3001,12 @@ export function installStateOverride($rootScope, $injector, cfg, flags) {
     back = usable(from) ? { name: from.name || name, params: params || {} } : (isSafeReturn(name) ? { name, params: params || {} } : null);
     if (view && view.state) view.state.returnRoute = (back && back.name) || (isSafeReturn(name) ? name : null);
   };
-  const engage = () => { engaged = true; cfg.open(back && back.name); };
+  const engage = () => {
+    engaged = true;
+    holdOverlay = true;
+    cfg.open(back && back.name);
+    try { setTimeout(() => { holdOverlay = false; }, 500); } catch (e) { holdOverlay = false; }
+  };
 
   function luaNavigate(name) {
     if (!name) return;
@@ -3028,8 +3053,9 @@ export function installStateOverride($rootScope, $injector, cfg, flags) {
   }
   const onOther = toState => {
     if (isTaken(toState)) { engaged = false; return; }
+    if (holdOverlay && view.isOpen && view.isOpen()) return; // Lua is putting the previous menu back under the overlay
     engaged = false;
-    if (!leaving && view.isOpen && view.isOpen()) view.close(true);
+    if (!leaving && view.isOpen && view.isOpen()) view.close(true, "route-changed");
   };
 
   // ui-router 0.x
@@ -3080,23 +3106,30 @@ if (typeof angular !== "undefined") {
       try { $injector.get("$timeout")(go, 0); } catch (e) { setTimeout(go, 0); }
     };
     const start = () => {
-      if (window.MarketplaceModMarket || window.RepoFinderMarket || !document.body) return;
-      let repoCtl = null, opener = null;
-      const mkt = createMarket(document, lua, {
-        openClassic: () => goState(REPO_STATE, repoFlags),
-        onClose: () => { const c = opener; opener = null; if (c) c.exit(); },
-      });
-      window.MarketplaceModMarket = mkt;
-      window.RepoFinderMarket = mkt;
-      ["CEFTypingLostFocus", "MarketplaceModHello", "MarketplaceModHome", "MarketplaceModTop", "MarketplaceModResults", "MarketplaceModDetail", "MarketplaceModSubscribed", "MarketplaceModToggle", "MarketplaceModCatalog", "MarketplaceModAuthors",
-        "MarketplaceModDownloads", "MarketplaceModInstalled", "onBeamMPServerListReceived", "MarketplaceModLibrary", "MarketplaceModHealth", "MarketplaceModLibMsg", "MarketplaceModLoadoutExport", "MarketplaceModPackExport", "MarketplaceModPackFiles", "MarketplaceModPackPreview", "MarketplaceModLoadoutFiles"]
-        .concat(mkt.events || []).filter((n, i, all) => all.indexOf(n) === i)
-        .forEach(n => $rootScope.$on(n, (e, data) => mkt.onEvent(n, data)));
-      GAME_DOWNLOAD_EVENTS.concat(GAME_REPO_EVENTS, GAME_MODS_EVENTS).forEach(n => $rootScope.$on(n, (e, data) => mkt.onGameEvent(n, data)));
-      try {
-        repoCtl = installStateOverride($rootScope, $injector, { state: REPO_STATE, view: mkt, fallbacks: FALLBACK_STATES,
-          open: from => { opener = repoCtl; if (from) mkt.state.returnRoute = from; mkt.open("home"); } }, repoFlags);
-      } catch (e) { console.error("Marketplace override", e); }
+      if (!document.body) return;
+      let repoCtl = window.__marketplaceModRepoCtl || null, opener = null;
+      let mkt = window.MarketplaceModMarket;
+      if (!mkt || !document.getElementById("rfm")) {
+        mkt = createMarket(document, lua, {
+          openClassic: () => goState(REPO_STATE, repoFlags),
+          onClose: () => { const c = opener; opener = null; if (c) c.exit(); },
+        });
+        window.MarketplaceModMarket = mkt;
+        window.RepoFinderMarket = mkt;
+        ["CEFTypingLostFocus", "MarketplaceModHello", "MarketplaceModHome", "MarketplaceModTop", "MarketplaceModResults", "MarketplaceModDetail", "MarketplaceModSubscribed", "MarketplaceModToggle", "MarketplaceModCatalog", "MarketplaceModAuthors",
+          "MarketplaceModDownloads", "MarketplaceModInstalled", "onBeamMPServerListReceived", "MarketplaceModLibrary", "MarketplaceModHealth", "MarketplaceModLibMsg", "MarketplaceModLoadoutExport", "MarketplaceModPackExport", "MarketplaceModPackFiles", "MarketplaceModPackPreview", "MarketplaceModLoadoutFiles"]
+          .concat(mkt.events || []).filter((n, i, all) => all.indexOf(n) === i)
+          .forEach(n => $rootScope.$on(n, (e, data) => mkt.onEvent(n, data)));
+        GAME_DOWNLOAD_EVENTS.concat(GAME_REPO_EVENTS, GAME_MODS_EVENTS).forEach(n => $rootScope.$on(n, (e, data) => mkt.onGameEvent(n, data)));
+      }
+      if (!window.__marketplaceModOverride) {
+        try {
+          repoCtl = installStateOverride($rootScope, $injector, { state: REPO_STATE, view: mkt, fallbacks: FALLBACK_STATES,
+            open: from => { opener = repoCtl; if (from) mkt.state.returnRoute = from; mkt.open("home"); } }, repoFlags);
+          window.__marketplaceModRepoCtl = repoCtl;
+          window.__marketplaceModOverride = true;
+        } catch (e) { console.error("Marketplace override", e); }
+      }
       lua('extensions.load("marketplaceMod"); extensions.load("marketplaceModLib"); extensions.load("ui_router")');
     };
     document.readyState === "loading" ? document.addEventListener("DOMContentLoaded", start) : start();
@@ -3105,7 +3138,8 @@ if (typeof angular !== "undefined") {
 
 // Vue / 0.39+ fallback: boot the overlay even if the Angular module never ran.
 export function bootMarketplaceStandalone() {
-  if (typeof window === "undefined" || window.MarketplaceModMarket || !document.body) return window.MarketplaceModMarket || null;
+  if (typeof window === "undefined" || !document.body) return window.MarketplaceModMarket || null;
+  if (window.MarketplaceModMarket && document.getElementById("rfm")) return window.MarketplaceModMarket;
   const lua = cmd => {
     try {
       if (typeof bngApi !== "undefined" && bngApi && bngApi.engineLua) { bngApi.engineLua(cmd); return; }
@@ -3118,6 +3152,18 @@ export function bootMarketplaceStandalone() {
   });
   window.MarketplaceModMarket = mkt;
   window.RepoFinderMarket = mkt;
+  try {
+    if (window.angular && document.body) {
+      const inj = window.angular.element(document.body).injector && window.angular.element(document.body).injector();
+      if (inj && !window.__marketplaceModOverride) {
+        const repoFlags = { bypass: false };
+        const ctl = installStateOverride(inj.get("$rootScope"), inj, { state: REPO_STATE, view: mkt, fallbacks: FALLBACK_STATES,
+          open: from => { if (from) mkt.state.returnRoute = from; mkt.open("home"); } }, repoFlags);
+        window.__marketplaceModRepoCtl = ctl;
+        window.__marketplaceModOverride = true;
+      }
+    }
+  } catch (e) { console.error("Marketplace standalone override", e); }
   lua('extensions.load("marketplaceMod"); extensions.load("marketplaceModLib"); extensions.load("ui_router")');
   return mkt;
 }

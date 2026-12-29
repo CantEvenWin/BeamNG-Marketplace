@@ -44,6 +44,7 @@ To uninstall, delete `Marketplace.zip` from the mods folder, or turn it off in t
 
 - Marketplace works in the main menu only. Once a level is loaded it stays idle, so it has no effect on in-game performance.
 - Closing Marketplace (✕, Esc, or Back) returns you to the screen you came from. If a game update ever leaves a blank screen after close, press Esc once more: Marketplace asks the game UI router to recover.
+- Marketplace does not change screens during a BeamMP join, a BeamMP session, or a level load.
 - It keeps its data (catalog cache, tags, notes, packs and settings) in `settings/marketplaceMod/` inside your BeamNG user folder.
 - Deleting mods always asks for confirmation first. Cleanup tools move files to a recycle folder instead of deleting them.
 
